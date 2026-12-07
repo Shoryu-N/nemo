@@ -18,12 +18,20 @@ import {
   toRecencyDiagnostics,
   type RecencyParameters,
 } from "./recency";
+import {
+  defaultPrfParameters,
+  rankCandidatesByPrf,
+  type PrfParameters,
+  type PrfRankingResult,
+} from "./prf";
 import {buildSimilarityMatrix} from "./similarity";
 import type {
   ContextCandidate,
   ContextSelectionFallback,
   ContextSelectionResult,
   ContextSelectionStrategy,
+  PrfSelectionDiagnostics,
+  ScoredContextCandidate,
 } from "./types";
 
 export const baselineMessageLimit = 20;
@@ -34,6 +42,7 @@ export const estimatedCharactersPerToken = 4;
 export type ContextSelectionOptions = {
   recencyParameters?: RecencyParameters;
   mmrParameters?: MmrParameters;
+  prfParameters?: PrfParameters;
 };
 
 /**
@@ -55,6 +64,7 @@ export function selectConversationContext(
     strategy,
     options.recencyParameters ?? defaultRecencyParameters,
     options.mmrParameters ?? defaultMmrParameters,
+    options.prfParameters ?? defaultPrfParameters,
   );
 }
 
@@ -103,6 +113,7 @@ function selectBm25Context(
   strategy: Exclude<ContextSelectionStrategy, "baseline">,
   recencyParameters: RecencyParameters,
   mmrParameters: MmrParameters,
+  prfParameters: PrfParameters,
 ): ContextSelectionResult {
   const baselineMessages = chronologicalCandidates.slice(-baselineMessageLimit);
   const estimatedBaselineTokens = estimateContextTokens(baselineMessages);
@@ -133,10 +144,8 @@ function selectBm25Context(
     strategy === "bm25_recency_mmr";
   const isMmrStrategy = strategy === "bm25_recency_mmr" ||
     strategy === "bm25_mmr";
-  const bm25RankedCandidates = isRecencyStrategy ? [] : rankCandidatesByBm25(
-    olderCandidates,
-    queryTerms,
-  );
+  const bm25RankedCandidates = isRecencyStrategy || strategy === "bm25_prf" ?
+    [] : rankCandidatesByBm25(olderCandidates, queryTerms);
   const recencyRankedCandidates = isRecencyStrategy ?
     rankCandidatesByBm25Recency(
       olderCandidates,
@@ -145,6 +154,18 @@ function selectBm25Context(
         ?.createdAtMillis ?? Number.NaN,
       recencyParameters,
     ) : [];
+
+  if (strategy === "bm25_prf") {
+    return selectPrfContext({
+      chronologicalCandidates,
+      olderCandidates,
+      anchors,
+      queryTerms,
+      estimatedBaselineTokens,
+      prfParameters,
+    });
+  }
+
   const positiveCandidates = isRecencyStrategy ?
     recencyRankedCandidates
       .filter(({bm25Score}) => bm25Score > 0)
@@ -181,6 +202,39 @@ function selectBm25Context(
     });
   }
 
+  return selectRankedContext({
+    chronologicalCandidates,
+    olderCandidates,
+    anchors,
+    estimatedBaselineTokens,
+    rankedCandidates: positiveCandidates,
+    buildRankedDiagnostics: (selectedIds) => isRecencyStrategy ?
+      toRecencyDiagnostics(recencyRankedCandidates, selectedIds) :
+      toScoredDiagnostics(bm25RankedCandidates),
+  });
+}
+
+type RankedContextInput = {
+  chronologicalCandidates: ContextCandidate[];
+  olderCandidates: ContextCandidate[];
+  anchors: ContextCandidate[];
+  estimatedBaselineTokens: number;
+  rankedCandidates: ContextCandidate[];
+  buildRankedDiagnostics: (
+    selectedIds: ReadonlySet<string>,
+  ) => ScoredContextCandidate[];
+  prfDiagnostics?: PrfSelectionDiagnostics;
+};
+
+function selectRankedContext({
+  chronologicalCandidates,
+  olderCandidates,
+  anchors,
+  estimatedBaselineTokens,
+  rankedCandidates,
+  buildRankedDiagnostics,
+  prfDiagnostics,
+}: RankedContextInput): ContextSelectionResult {
   const selectedInSelectionOrder = [...anchors];
   const selectedIds = new Set(anchors.map(({id}) => id));
   const skippedForBudgetMessageIds: string[] = [];
@@ -189,7 +243,7 @@ function selectBm25Context(
     estimatedBaselineTokens - estimateContextTokens(anchors),
   );
 
-  for (const candidate of positiveCandidates) {
+  for (const candidate of rankedCandidates) {
     if (selectedInSelectionOrder.length >= baselineMessageLimit) {
       break;
     }
@@ -238,15 +292,112 @@ function selectBm25Context(
     estimatedBaselineTokens,
     diagnostics: {
       candidateMessageIds: chronologicalCandidates.map(({id}) => id),
-      rankedCandidates: isRecencyStrategy ?
-        toRecencyDiagnostics(recencyRankedCandidates, selectedIds) :
-        toScoredDiagnostics(bm25RankedCandidates),
+      rankedCandidates: buildRankedDiagnostics(selectedIds),
       selectedMessageIds: selectedInSelectionOrder.map(({id}) => id),
       finalChronologicalMessageIds: selectedMessages.map(({id}) => id),
       skippedForBudgetMessageIds,
       fallback: usedRecentBackfill ? "recent_backfill" : "none",
+      ...(prfDiagnostics ? {prf: prfDiagnostics} : {}),
     },
   };
+}
+
+type PrfContextInput = {
+  chronologicalCandidates: ContextCandidate[];
+  olderCandidates: ContextCandidate[];
+  anchors: ContextCandidate[];
+  queryTerms: string[];
+  estimatedBaselineTokens: number;
+  prfParameters: PrfParameters;
+};
+
+function selectPrfContext({
+  chronologicalCandidates,
+  olderCandidates,
+  anchors,
+  queryTerms,
+  estimatedBaselineTokens,
+  prfParameters,
+}: PrfContextInput): ContextSelectionResult {
+  const ranking = rankCandidatesByPrf(
+    olderCandidates,
+    queryTerms,
+    prfParameters,
+  );
+  const prfDiagnostics = toPrfSelectionDiagnostics(ranking);
+
+  if (ranking.feedbackDocumentIds.length === 0) {
+    const baselineMessages = chronologicalCandidates.slice(
+      -baselineMessageLimit,
+    );
+
+    return buildFallbackResult(
+      chronologicalCandidates,
+      baselineMessages,
+      estimatedBaselineTokens,
+      "no_positive_match",
+      toPrfCandidateDiagnostics(
+        ranking,
+        new Set(baselineMessages.map(({id}) => id)),
+      ),
+      prfDiagnostics,
+    );
+  }
+
+  return selectRankedContext({
+    chronologicalCandidates,
+    olderCandidates,
+    anchors,
+    estimatedBaselineTokens,
+    rankedCandidates: ranking.rankedCandidates
+      .filter(({finalPrfScore}) => finalPrfScore > 0)
+      .map(({candidate}) => candidate),
+    buildRankedDiagnostics: (selectedIds) => toPrfCandidateDiagnostics(
+      ranking,
+      selectedIds,
+    ),
+    prfDiagnostics,
+  });
+}
+
+function toPrfSelectionDiagnostics(
+  ranking: PrfRankingResult,
+): PrfSelectionDiagnostics {
+  return {
+    originalQueryTerms: ranking.originalQueryTerms,
+    historicalCandidateCount: ranking.initialRankedCandidates.length,
+    firstStageRankedMessageIds: ranking.initialRankedCandidates.map(
+      ({candidate}) => candidate.id,
+    ),
+    feedbackMessageIds: ranking.feedbackDocumentIds,
+    validFeedbackMessageCount: ranking.feedbackDocumentIds.length,
+    candidateExpansionTerms: ranking.candidateExpansionTerms,
+    selectedExpansionTerms: ranking.selectedExpansionTerms,
+    expandedQueryTerms: ranking.expandedQueryTerms,
+    expansionFallback: ranking.expansionFallback,
+    beta: ranking.parameters.beta,
+  };
+}
+
+function toPrfCandidateDiagnostics(
+  ranking: PrfRankingResult,
+  selectedIds: ReadonlySet<string>,
+): ScoredContextCandidate[] {
+  return ranking.rankedCandidates.map((ranked) => ({
+    messageId: ranked.candidate.id,
+    score: ranked.finalPrfScore,
+    bm25Score: ranked.originalBm25Score,
+    normalizedBm25Score: ranked.normalizedOriginalScore,
+    originalBm25Score: ranked.originalBm25Score,
+    expansionBm25Score: ranked.expansionBm25Score,
+    normalizedOriginalScore: ranked.normalizedOriginalScore,
+    normalizedExpansionScore: ranked.normalizedExpansionScore,
+    finalPrfScore: ranked.finalPrfScore,
+    firstStageRankingPosition: ranked.firstStageRankingPosition,
+    secondStageRankingPosition: ranked.secondStageRankingPosition,
+    rankingPosition: ranked.secondStageRankingPosition,
+    includedInFinalContext: selectedIds.has(ranked.candidate.id),
+  }));
 }
 
 type MmrContextInput = {
@@ -438,6 +589,7 @@ function buildFallbackResult(
   fallback: ContextSelectionFallback,
   rankedCandidates:
     ContextSelectionResult["diagnostics"]["rankedCandidates"] = [],
+  prfDiagnostics?: PrfSelectionDiagnostics,
 ): ContextSelectionResult {
   const selectedIds = selectedMessages.map(({id}) => id);
 
@@ -452,6 +604,7 @@ function buildFallbackResult(
       finalChronologicalMessageIds: selectedIds,
       skippedForBudgetMessageIds: [],
       fallback,
+      ...(prfDiagnostics ? {prf: prfDiagnostics} : {}),
     },
   };
 }

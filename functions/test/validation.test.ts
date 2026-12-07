@@ -52,6 +52,16 @@ describe("validateAnalyzeConversationInput", () => {
     },
   );
 
+  it("accepts Method E with the BM25 plus PRF strategy", () => {
+    expect(validateAnalyzeConversationInput({
+      replyAs: "alice",
+      strategy: "bm25_prf",
+    })).toEqual({
+      replyAs: "alice",
+      strategy: "bm25_prf",
+    });
+  });
+
   it("rejects a missing replyAs", () => {
     expect(() => validateAnalyzeConversationInput({strategy: "baseline"}))
       .toThrow(
@@ -105,16 +115,16 @@ describe("validateAnalyzeConversationInput", () => {
       replyAs: "alice",
       strategy: "semantic",
     })).toThrow(
-      "strategy must be one of the five implemented context strategies.",
+      "strategy must be one of the six implemented context strategies.",
     );
   });
 
   it("rejects future strategies that are not enabled", () => {
     expect(() => validateAnalyzeConversationInput({
       replyAs: "alice",
-      strategy: "bm25_prf",
+      strategy: "bm25_semantic",
     })).toThrow(
-      "strategy must be one of the five implemented context strategies.",
+      "strategy must be one of the six implemented context strategies.",
     );
   });
 

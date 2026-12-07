@@ -5,7 +5,8 @@ export type ContextSelectionStrategy =
   | "bm25"
   | "bm25_recency"
   | "bm25_recency_mmr"
-  | "bm25_mmr";
+  | "bm25_mmr"
+  | "bm25_prf";
 
 export type ContextCandidate = ConversationMessage & {
   id: string;
@@ -38,7 +39,32 @@ export type ScoredContextCandidate = {
   mmrScore?: number;
   includedByMmr?: boolean;
   skippedForBudget?: boolean;
+  originalBm25Score?: number;
+  expansionBm25Score?: number;
+  normalizedOriginalScore?: number;
+  normalizedExpansionScore?: number;
+  finalPrfScore?: number;
+  firstStageRankingPosition?: number;
+  secondStageRankingPosition?: number;
   includedInFinalContext?: boolean;
+};
+
+export type PrfExpansionFallback =
+  | "none"
+  | "no_positive_initial_match"
+  | "no_valid_expansion_terms";
+
+export type PrfSelectionDiagnostics = {
+  originalQueryTerms: string[];
+  historicalCandidateCount: number;
+  firstStageRankedMessageIds: string[];
+  feedbackMessageIds: string[];
+  validFeedbackMessageCount: number;
+  candidateExpansionTerms: {term: string; score: number}[];
+  selectedExpansionTerms: string[];
+  expandedQueryTerms: string[];
+  expansionFallback: PrfExpansionFallback;
+  beta: number;
 };
 
 /**
@@ -53,6 +79,7 @@ export type ContextSelectionDiagnostics = {
   finalChronologicalMessageIds: string[];
   skippedForBudgetMessageIds: string[];
   fallback: ContextSelectionFallback;
+  prf?: PrfSelectionDiagnostics;
 };
 
 export type ContextSelectionResult = {

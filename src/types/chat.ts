@@ -6,6 +6,7 @@ export type ContextSelectionStrategy =
   | 'bm25_recency'
   | 'bm25_recency_mmr'
   | 'bm25_mmr'
+  | 'bm25_prf'
 
 export type DisplayUser = {
   id: DisplayUserId

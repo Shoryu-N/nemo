@@ -256,7 +256,7 @@ describe('Firebase emulator integration', () => {
     await expect(
       functionsModule.analyzeConversation({
         replyAs: 'alice',
-        strategy: 'bm25_prf',
+        strategy: 'bm25_semantic',
       } as Parameters<typeof functionsModule.analyzeConversation>[0]),
     ).rejects.toMatchObject({
       code: 'functions/invalid-argument',
@@ -277,6 +277,7 @@ describe('Firebase emulator integration', () => {
     'bm25_recency',
     'bm25_recency_mmr',
     'bm25_mmr',
+    'bm25_prf',
   ] as const)(
     'INT-006 returns empty-conversation analysis for %s without OpenAI',
     async (strategy) => {
