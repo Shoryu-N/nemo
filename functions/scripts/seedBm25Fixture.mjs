@@ -36,11 +36,17 @@ const fixtureConfigurations = {
     fileName: "prfComparisonConversation.json",
     commandName: "seed:prf",
   },
+  "prf-drift": {
+    displayName: "PRF Query Drift Comparison",
+    expectedCount: 29,
+    fileName: "prfQueryDriftConversation.json",
+    commandName: "seed:prf:drift",
+  },
 };
 const fixtureConfiguration = fixtureConfigurations[fixtureKind];
 
 if (!fixtureConfiguration) {
-  throw new Error("Fixture must be bm25, recency, mmr, or prf.");
+  throw new Error("Fixture must be bm25, recency, mmr, prf, or prf-drift.");
 }
 
 const fixturePath = join(
