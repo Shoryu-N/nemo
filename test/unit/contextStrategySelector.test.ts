@@ -5,7 +5,7 @@ import {ContextStrategySelector} from
   '../../src/components/ContextStrategySelector'
 
 describe('context strategy selector options', () => {
-  it('exposes only the five implemented strategies with consistent values', () => {
+  it('exposes only the six implemented strategies with consistent values', () => {
     const markup = renderToStaticMarkup(createElement(
       ContextStrategySelector,
       {
@@ -25,6 +25,9 @@ describe('context strategy selector options', () => {
     expect(markup).toContain('Method C — BM25 + Recency + MMR')
     expect(markup).toContain('value="bm25_mmr"')
     expect(markup).toContain('Method D — BM25 + MMR')
-    expect(markup).not.toContain('PRF')
+    expect(markup).toContain('value="bm25_prf"')
+    expect(markup).toContain(
+      'Method E — BM25 + Pseudo-Relevance Feedback',
+    )
   })
 })

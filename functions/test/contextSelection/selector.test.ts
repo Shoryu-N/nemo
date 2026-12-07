@@ -10,6 +10,10 @@ import {
   mmrComparisonFixture,
   mmrExpectedFactIds,
   mmrFixtureMetadata,
+  prfBridgeTargetMessageId,
+  prfComparisonFixture,
+  prfDriftFixtureMetadata,
+  prfQueryDriftFixture,
   recencyComparisonFixture,
 } from "../fixtures/contextSelectionFixtures";
 
@@ -89,6 +93,7 @@ describe("context strategy selector", () => {
     "bm25_recency",
     "bm25_recency_mmr",
     "bm25_mmr",
+    "bm25_prf",
   ] as const)(
     "returns an empty selection for empty history with %s",
     (strategy) => {
@@ -104,6 +109,7 @@ describe("context strategy selector", () => {
     "bm25_recency",
     "bm25_recency_mmr",
     "bm25_mmr",
+    "bm25_prf",
   ] as const)(
     "keeps every message in a small candidate set with %s",
     (strategy) => {
@@ -144,32 +150,35 @@ describe("context strategy selector", () => {
       .toBe("message-4");
   });
 
-  it("never drops anchors when a ranked candidate exceeds the budget", () => {
-    const candidates = [
-      message("oversized-match", 0, `nebula ${"detail ".repeat(140)}`),
-      ...Array.from({length: 20}, (_, index) => message(
-        `short-${index}`,
-        index + 1,
-        index >= 17 ? "nebula" : "x",
-      )),
-    ];
-    const result = selectConversationContext(candidates, "bm25");
-    const finalIds = result.diagnostics.finalChronologicalMessageIds;
+  it.each(["bm25", "bm25_prf"] as const)(
+    "never drops anchors when a %s candidate exceeds the budget",
+    (strategy) => {
+      const candidates = [
+        message("oversized-match", 0, `nebula ${"detail ".repeat(140)}`),
+        ...Array.from({length: 20}, (_, index) => message(
+          `short-${index}`,
+          index + 1,
+          index >= 17 ? "nebula" : "x",
+        )),
+      ];
+      const result = selectConversationContext(candidates, strategy);
+      const finalIds = result.diagnostics.finalChronologicalMessageIds;
 
-    expect(result.diagnostics.skippedForBudgetMessageIds)
-      .toContain("oversized-match");
-    expect(finalIds).not.toContain("oversized-match");
-    expect(finalIds).toEqual(expect.arrayContaining([
-      "short-17",
-      "short-18",
-      "short-19",
-    ]));
-    expect(result.selectedMessages.length).toBeLessThanOrEqual(
-      baselineMessageLimit,
-    );
-    expect(result.estimatedContextTokens)
-      .toBeLessThanOrEqual(result.estimatedBaselineTokens);
-  });
+      expect(result.diagnostics.skippedForBudgetMessageIds)
+        .toContain("oversized-match");
+      expect(finalIds).not.toContain("oversized-match");
+      expect(finalIds).toEqual(expect.arrayContaining([
+        "short-17",
+        "short-18",
+        "short-19",
+      ]));
+      expect(result.selectedMessages.length).toBeLessThanOrEqual(
+        baselineMessageLimit,
+      );
+      expect(result.estimatedContextTokens)
+        .toBeLessThanOrEqual(result.estimatedBaselineTokens);
+    },
+  );
 
   it("lets Method B prefer a newer comparable relevant revision", () => {
     const methodA = selectConversationContext(
@@ -386,6 +395,171 @@ describe("context strategy selector", () => {
     expect(methodD.diagnostics.finalChronologicalMessageIds)
       .not.toContain("newer-venue-harbor");
   });
+
+  it("uses PRF bridge terms to select an original-zero target", () => {
+    const methodA = selectConversationContext(prfComparisonFixture, "bm25");
+    const methodE = selectConversationContext(
+      prfComparisonFixture,
+      "bm25_prf",
+    );
+    const targetDiagnostic = methodE.diagnostics.rankedCandidates.find(
+      ({messageId}) => messageId === prfBridgeTargetMessageId,
+    );
+
+    expect(methodA.diagnostics.finalChronologicalMessageIds)
+      .not.toContain(prfBridgeTargetMessageId);
+    expect(methodE.diagnostics.finalChronologicalMessageIds)
+      .toContain(prfBridgeTargetMessageId);
+    expect(targetDiagnostic).toMatchObject({
+      originalBm25Score: 0,
+      includedInFinalContext: true,
+    });
+    expect(targetDiagnostic?.expansionBm25Score).toBeGreaterThan(0);
+    expect(targetDiagnostic?.finalPrfScore).toBeGreaterThan(0);
+    expect(methodE.diagnostics.prf?.feedbackMessageIds).toEqual([
+      "prf-bridge-01",
+      "prf-bridge-02",
+      "prf-bridge-03",
+    ]);
+    expect(methodE.diagnostics.prf?.selectedExpansionTerms)
+      .toEqual(expect.arrayContaining([
+        "archive",
+        "automobile",
+        "invoice",
+        "service",
+      ]));
+  });
+
+  it("keeps PRF anchors, count, budget, uniqueness, and chronology", () => {
+    const result = selectConversationContext(
+      prfComparisonFixture,
+      "bm25_prf",
+    );
+    const ids = result.diagnostics.finalChronologicalMessageIds;
+    const indexes = result.selectedMessages.map(
+      ({chronologicalIndex}) => chronologicalIndex,
+    );
+
+    expect(ids).toEqual(expect.arrayContaining([
+      "prf-anchor-locate",
+      "prf-anchor-details",
+      "prf-anchor-reference",
+    ]));
+    expect(result.selectedMessages.length).toBeLessThanOrEqual(
+      baselineMessageLimit,
+    );
+    expect(result.estimatedContextTokens)
+      .toBeLessThanOrEqual(result.estimatedBaselineTokens);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(indexes).toEqual([...indexes].sort((left, right) => left - right));
+  });
+
+  it("does not select an expansion match that exceeds the budget", () => {
+    const candidates = prfComparisonFixture.map((candidate) =>
+      candidate.id === prfBridgeTargetMessageId ? {
+        ...candidate,
+        text: `${candidate.text} ${"detail ".repeat(140)}`,
+      } : candidate,
+    );
+    const result = selectConversationContext(candidates, "bm25_prf");
+    const oversized = result.diagnostics.rankedCandidates.find(
+      ({messageId}) => messageId === prfBridgeTargetMessageId,
+    );
+
+    expect(oversized?.originalBm25Score).toBe(0);
+    expect(oversized?.expansionBm25Score).toBeGreaterThan(0);
+    expect(oversized?.includedInFinalContext).toBe(false);
+    expect(result.diagnostics.skippedForBudgetMessageIds)
+      .toContain(prfBridgeTargetMessageId);
+  });
+
+  it("makes PRF beta zero reproduce Method A context selection", () => {
+    const methodA = selectConversationContext(prfComparisonFixture, "bm25");
+    const betaZero = selectConversationContext(
+      prfComparisonFixture,
+      "bm25_prf",
+      {
+        prfParameters: {
+          feedbackDocumentCount: 3,
+          expansionTermCount: 5,
+          beta: 0,
+        },
+      },
+    );
+
+    expect(betaZero.diagnostics.finalChronologicalMessageIds)
+      .toEqual(methodA.diagnostics.finalChronologicalMessageIds);
+  });
+
+  it("makes empty PRF expansion reproduce Method A context selection", () => {
+    const methodA = selectConversationContext(prfComparisonFixture, "bm25");
+    const noExpansion = selectConversationContext(
+      prfComparisonFixture,
+      "bm25_prf",
+      {
+        prfParameters: {
+          feedbackDocumentCount: 3,
+          expansionTermCount: 0,
+          beta: 0.25,
+        },
+      },
+    );
+
+    expect(noExpansion.diagnostics.prf?.expansionFallback)
+      .toBe("no_valid_expansion_terms");
+    expect(noExpansion.diagnostics.finalChronologicalMessageIds)
+      .toEqual(methodA.diagnostics.finalChronologicalMessageIds);
+  });
+
+  it("keeps Method A fallback when PRF has no initial match", () => {
+    const methodA = selectConversationContext(lexicalMismatchFixture, "bm25");
+    const methodE = selectConversationContext(
+      lexicalMismatchFixture,
+      "bm25_prf",
+    );
+
+    expect(methodE.diagnostics.fallback).toBe("no_positive_match");
+    expect(methodE.diagnostics.prf).toMatchObject({
+      feedbackMessageIds: [],
+      selectedExpansionTerms: [],
+      expansionFallback: "no_positive_initial_match",
+    });
+    expect(methodE.diagnostics.finalChronologicalMessageIds)
+      .toEqual(methodA.diagnostics.finalChronologicalMessageIds);
+  });
+
+  it("exposes query drift without tuning it away", () => {
+    const methodA = selectConversationContext(
+      prfQueryDriftFixture,
+      "bm25",
+    );
+    const methodE = selectConversationContext(
+      prfQueryDriftFixture,
+      "bm25_prf",
+    );
+    const methodADriftCount = selectedDriftCount(methodA.selectedMessages);
+    const methodEDriftCount = selectedDriftCount(methodE.selectedMessages);
+    const methodAFactCount = selectedDriftFactCount(methodA.selectedMessages);
+    const methodEFactCount = selectedDriftFactCount(methodE.selectedMessages);
+
+    expect(methodE.diagnostics.prf?.selectedExpansionTerms)
+      .toEqual(expect.arrayContaining(["catalog", "mercury"]));
+    expect(methodEDriftCount).toBeGreaterThan(methodADriftCount);
+    expect(methodEFactCount).toBeLessThan(methodAFactCount);
+  });
+
+  it("is deterministic for the PRF fixture", () => {
+    const first = selectConversationContext(
+      prfComparisonFixture,
+      "bm25_prf",
+    );
+    const second = selectConversationContext(
+      prfComparisonFixture,
+      "bm25_prf",
+    );
+
+    expect(second).toEqual(first);
+  });
 });
 
 function selectedFactIds(candidates: ContextCandidate[]): Set<string> {
@@ -403,4 +577,18 @@ function selectedGroupCount(
   return candidates.filter(({id}) => (
     mmrFixtureMetadata.get(id)?.redundancyGroup === group
   )).length;
+}
+
+function selectedDriftCount(candidates: ContextCandidate[]): number {
+  return candidates.filter(({id}) => (
+    prfDriftFixtureMetadata.get(id)?.driftGroup === "mercury_catalog"
+  )).length;
+}
+
+function selectedDriftFactCount(candidates: ContextCandidate[]): number {
+  return new Set(candidates.flatMap(({id}) => {
+    const atomicFactId = prfDriftFixtureMetadata.get(id)?.atomicFactId;
+
+    return atomicFactId ? [atomicFactId] : [];
+  })).size;
 }

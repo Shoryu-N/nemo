@@ -4,6 +4,9 @@ import projectorCalibrationConversation from
 import recencyComparisonConversation from
   "./recencyComparisonConversation.json";
 import mmrLaunchConversation from "./mmrLaunchConversation.json";
+import prfComparisonConversation from "./prfComparisonConversation.json";
+import prfQueryDriftConversation from
+  "./prfQueryDriftConversation.json";
 
 function message(
   id: string,
@@ -98,5 +101,57 @@ export const mmrFixtureMetadata = new Map(
   mmrLaunchConversation.map(({id, factId, redundancyGroup}) => [id, {
     factId,
     redundancyGroup,
+  }]),
+);
+
+function explicitFixtureMessage(
+  fixtureMessage: {
+    id: string;
+    senderId: string;
+    text: string;
+    createdAt: string;
+  },
+  index: number,
+): ContextCandidate {
+  return {
+    id: fixtureMessage.id,
+    chronologicalIndex: index,
+    createdAtMillis: Date.parse(fixtureMessage.createdAt),
+    senderId: fixtureMessage.senderId as "alice" | "bob",
+    senderName: fixtureMessage.senderId === "alice" ? "Alice" : "Bob",
+    text: fixtureMessage.text,
+  };
+}
+
+export const prfComparisonFixture: ContextCandidate[] =
+  prfComparisonConversation.map(explicitFixtureMessage);
+
+export const prfQueryDriftFixture: ContextCandidate[] =
+  prfQueryDriftConversation.map(explicitFixtureMessage);
+
+export const prfBridgeTargetMessageId = "prf-target-invoice-location";
+export const prfBridgeAtomicFactIds = [
+  "invoice_location_blue_archive_cabinet",
+] as const;
+
+export const prfBridgeFixtureMetadata = new Map(
+  prfComparisonConversation.map(({id, relevance, atomicFactId, role}) => [
+    id,
+    {relevance, atomicFactId, role},
+  ]),
+);
+
+export const prfDriftFixtureMetadata = new Map(
+  prfQueryDriftConversation.map(({
+    id,
+    relevance,
+    atomicFactId,
+    driftGroup,
+    role,
+  }) => [id, {
+    relevance,
+    atomicFactId,
+    driftGroup,
+    role,
   }]),
 );

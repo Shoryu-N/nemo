@@ -39,15 +39,17 @@ The Capstone will implement and compare:
 4. **Method C:** BM25 plus recency scoring and Maximal Marginal Relevance
    (MMR).
 5. **Method D:** BM25 plus MMR, without recency scoring.
+6. **Method E:** BM25 plus classical pseudo-relevance feedback (PRF).
 
 Methods A-D form a controlled four-arm comparison. Separating Method B's
 recency component from Methods C and D's diversity component allows the study
 to attribute observed selection differences to recency, diversity, or their
 combination instead of changing both factors in one comparison.
 
-**Method E**, BM25 plus Pseudo-Relevance Feedback (PRF), is planned as separate
-future work. PRF will investigate classical, model-free query expansion rather
-than the recency/diversity factor comparison.
+Method E is a separate classical, model-free query-expansion investigation. It
+uses the strongest first-stage BM25 messages as pseudo-relevant feedback,
+extracts document-weighted TF-IDF expansion terms, and performs a second BM25
+ranking. It does not use recency or MMR.
 
 Iteration 1 asks whether BM25-based selection can retrieve messages that are
 lexically relevant to the current topic from a larger bounded history while
@@ -58,8 +60,7 @@ AI output quality.
 
 Iteration 2 completed a literature review of BM25 extensions and alternatives
 and produced the revised experimental design above. Iteration 3 implements
-Methods B, C, and D incrementally. Methods B-D are now implemented and enabled;
-manual OpenAI evaluation of Methods C and D remains pending.
+Methods B-E incrementally. Methods B-E are now implemented and enabled.
 
 ## 4. Preserved Study Project Baseline
 
@@ -107,15 +108,15 @@ It made no production context-selection strategy change.
 
 Method B adds BM25 score normalization, exponential timestamp-based recency, a
 recency-specific deterministic fixture, explainable local diagnostics, and
-focused tests. Methods C and D are also implemented and exposed in the backend
-and frontend. They add shared lexical TF-IDF cosine similarity, one shared
-greedy MMR selector, an MMR-specific deterministic fixture, and iterative
-fixture-only diagnostics. Implementation and automated verification are
-complete; the planned manual OpenAI comparison for C/D has not yet been run.
+focused tests. Methods C and D add shared lexical TF-IDF cosine similarity, one
+shared greedy MMR selector, an MMR-specific deterministic fixture, and
+iterative fixture-only diagnostics. Method E adds deterministic two-stage BM25
+PRF, a successful lexical-bridge fixture, an adverse query-drift fixture, and
+stage-specific diagnostics. All four methods are implemented and exposed in
+the backend and frontend.
 
 Embeddings, external retrieval APIs, trained retrieval models, and persistent
-long-term AI memory remain excluded. Method E is future work rather than part
-of the current implementation.
+long-term AI memory remain excluded.
 
 ## 6. Context-Selection Architecture
 
@@ -145,14 +146,15 @@ The callable request is:
     | "bm25"
     | "bm25_recency"
     | "bm25_recency_mmr"
-    | "bm25_mmr";
+    | "bm25_mmr"
+    | "bm25_prf";
 }
 ```
 
-Both fields are required and unexpected fields are rejected. Future strategy
-names, including Method E, remain invalid. Ranking parameters are internal and
-are not accepted from clients. The callable response retains the exact Study
-Project result shape and does not expose selection diagnostics.
+Both fields are required and unexpected fields are rejected. Unknown future
+strategy names remain invalid. Ranking parameters are internal and are not
+accepted from clients. The callable response retains the exact Study Project
+result shape and does not expose selection diagnostics.
 
 ## 7. Candidate Retrieval
 
@@ -165,7 +167,7 @@ without BM25 scoring.
 ### 7.2 BM25-Based Methods
 
 The backend retrieves at most the latest 100 Firestore message documents for
-Methods A-D. This is a bounded research window, not unbounded memory.
+Methods A-E. This is a bounded research window, not unbounded memory.
 Invalid records, including records without a valid Firestore timestamp, are
 excluded using backend validation.
 
@@ -371,7 +373,74 @@ Method D has no exponential decay, recency-weighted relevance, or implicit
 timestamp bonus. It still shares the common latest-three anchors and recent
 backfill policy; those bounded-context policies are not scoring signals.
 
-## 11. Frontend Strategy Behavior
+## 11. Method E: BM25 Plus Pseudo-Relevance Feedback
+
+### 11.1 Purpose and First Stage
+
+Method E tests whether the conversation itself can supply lexical bridge terms
+that recover an older relevant message with no direct overlap with the latest
+three-message query. The original query, tokenizer, BM25 parameters, candidate
+window, and latest-three anchors are exactly Method A's.
+
+First-stage BM25 ranks all historical candidates using only the original query.
+The first three positive-scoring candidates are treated as pseudo-relevant
+feedback documents. A non-positive candidate never becomes a feedback document;
+if fewer than three are positive, Method E uses only those available.
+
+### 11.2 Expansion-Term Extraction
+
+Expansion candidates are calculated across the selected feedback documents:
+
+```text
+TF(t, d) = count(t, d) / messageTokenCount(d)
+IDF(t) = ln((N + 1) / (DF(t) + 1)) + 1
+feedbackWeight(d) = 1 / firstStageRank(d)
+
+expansionScore(t) = sum over feedback documents d of:
+  feedbackWeight(d) * TF(t, d) * IDF(t)
+```
+
+`N` and `DF` use the complete historical-candidate corpus. Terms already in the
+original query, common English stopwords, empty tokens, and one-character
+tokens are excluded. Candidates are sorted by descending expansion score and
+then lexicographically for deterministic ties. At most five unique expansion
+terms are retained. This stopword list is intentionally small and local; term
+selection is lexical and language-specific, not semantic or learned.
+
+### 11.3 Second Stage and Eligibility
+
+Method E scores each historical candidate twice: BM25 with the original query
+and BM25 with only the selected expansion terms. Each score family is normalized
+independently by its own maximum:
+
+```text
+finalScore(d) = 0.75 * normalizedOriginalBM25(d)
+  + 0.25 * normalizedExpansionBM25(d)
+```
+
+The expansion weight `beta` is `0.25`; the original-query weight is `1 - beta`.
+A candidate with zero original-query score but positive expansion-query score is
+eligible, which is the intended lexical-bridge behavior. Final-score ties use
+original BM25, chronological ordinal, and message ID. With `beta = 0`, ordering
+and selection are exactly Method A.
+
+Feedback count, expansion-term count, and beta are internal typed parameters,
+not client inputs. Invalid internal values fall back to documented defaults.
+No embedding, trained model, external retrieval service, recency score, or MMR
+penalty is used.
+
+### 11.4 Selection and Fallback Behavior
+
+Method E reuses Method A's anchor reservation, 20-message cap,
+Baseline-derived approximate token budget, oversized-candidate skipping,
+recent backfill, final chronological ordering, and deterministic repeatability.
+An empty original query or no positive first-stage match uses the existing
+Baseline fallback. If feedback exists but produces no valid expansion term,
+the expansion component is zero and the result is exactly Method A. An
+expansion-only candidate remains subject to the same count and budget limits as
+every other ranked candidate.
+
+## 12. Frontend Strategy Behavior
 
 The AI panel provides:
 
@@ -380,6 +449,7 @@ The AI panel provides:
 - `Method B — BM25 + Recency`
 - `Method C — BM25 + Recency + MMR`
 - `Method D — BM25 + MMR`
+- `Method E — BM25 + Pseudo-Relevance Feedback`
 
 Baseline is the default. The selected strategy is included in every callable
 request. Changing strategy clears displayed Alice and Bob analyses and errors
@@ -390,7 +460,7 @@ invalidated result from appearing later.
 Analysis and Use Reply continue to create no message. Only the existing Send
 action writes a message.
 
-## 12. Measurements and Diagnostic Visibility
+## 13. Measurements and Diagnostic Visibility
 
 Production structured logs may include only:
 
@@ -415,7 +485,14 @@ selection iteration, maximum similarity and responsible selected-message ID,
 redundancy penalty, iteration-specific MMR score, MMR inclusion, and budget
 skip. They are not returned by the callable or written to production logs.
 
-## 13. Testing and Acceptance Criteria
+Method E diagnostics additionally expose the original query terms, first-stage
+ranking, selected feedback IDs, scored expansion-term candidates, selected
+terms, the expanded-query representation, original and expansion BM25 scores,
+both normalized components, final score, first- and second-stage ranks, final
+inclusion, and expansion fallback. These details are fictional-fixture and
+test-only data.
+
+## 14. Testing and Acceptance Criteria
 
 Automated tests cover tokenization, term frequency, IDF, document-length
 normalization, relevance ranking, missing terms, empty queries, empty histories,
@@ -434,6 +511,14 @@ negative scores, duplicate IDs, deterministic ties, invalid lambda, count and
 budget constraints, lambda-one parent-method equivalence, absence of a Method D
 timestamp bonus, all anchors/fallbacks, strict callable validation, and all five
 frontend options.
+
+Method E tests additionally cover positive top-K feedback selection, fewer or
+zero feedback documents, document-length-normalized TF, the specified IDF and
+rank weighting, filtering and deterministic ties, separate score
+normalization, expansion-only eligibility, beta-zero Method A equivalence,
+empty expansion, no-initial-match fallback, count and token budgets, anchors,
+chronology, repeatability, strict callable validation, and the sixth frontend
+option.
 
 A deterministic fictional fixture contains more than 20 messages. An important
 older message outside the Baseline window shares lexical terms with the latest
@@ -459,11 +544,24 @@ from implementation output. The emulator-only `npm run seed:mmr` command is
 deterministic, idempotent, loopback-restricted, production-credential guarded,
 and refuses unrelated or conflicting room data.
 
+The 29-message PRF Bridge fixture contains an older relevant invoice-location
+fact with no original-query overlap and three first-stage car-repair feedback
+messages that supply terms such as `automobile`, `service`, `invoice`, and
+`archive`. Method A misses the old fact; Method E retrieves it through expansion.
+The separate 29-message PRF Query Drift fixture intentionally places an
+incidental Mercury-catalog topic in the strongest feedback documents. It tests
+that PRF can amplify a misleading subtopic and reduce reference-fact coverage.
+The existing lexical-mismatch fixture remains the no-positive-first-stage case,
+where Method E must preserve Method A's fallback exactly. The emulator-only
+`npm run seed:prf` command seeds the bridge fixture with the same deterministic,
+idempotent, loopback-only, credential, unrelated-data, and conflict protections
+as the other seeders.
+
 The complete Study Project unit, Security Rules, integration, lint, and build
 checks must continue to pass unless an assertion is intentionally updated for
 the required callable contract.
 
-## 14. Evaluation Methodology
+## 15. Evaluation Methodology
 
 Context selection will be evaluated separately from OpenAI generation using
 fictional histories with reference relevant-message IDs and important-fact
@@ -483,7 +581,7 @@ human review where practical.
 
 No quality improvement will be claimed without measured evidence.
 
-### 14.1 Current Constructed-Fixture Observations
+### 15.1 Current Constructed-Fixture Observations
 
 For the Orion fixture, the estimated Baseline budget is 363 tokens. The
 deterministic selector produced:
@@ -495,6 +593,7 @@ deterministic selector produced:
 | Method B | 16 | 363 | 4 | 4 | 6 | 0.512 |
 | Method C | 18 | 356 | 8 | 1 | 3 | 0.125 |
 | Method D | 18 | 360 | 8 | 4 | 1 | 0.144 |
+| Method E | 16 | 362 | 2 | 11 | 0 | 0.715 |
 
 Defined-fact coverage counts unique predefined fact IDs among selected
 historical messages. Redundancy counts are selected historical messages in the
@@ -506,29 +605,59 @@ On this constructed fixture, both MMR methods covered all eight defined facts
 and reduced repeated evidence relative to Method A/B, but both also selected
 the old Riverside and new Harbor venue revisions. This is a concrete temporal
 consistency trade-off: diversity does not determine which statement is true or
-current. On the separate recency fixture, Method C retained newer Harbor Hall;
-Method D did not, because it has no recency relevance component. On the
-Projector Calibration fixture Methods A-D preserved the older projector fact
-and all anchors. On the lexical-mismatch fixture Methods A-D all used the
+current. Method E behaved like Method A on Orion because its selected expansion
+terms did not bridge to additional reference facts. On the separate Aurora
+recency fixture, Method A retained older Cedar Hall, Methods B and C retained
+newer Harbor Hall, and Method D retained neither venue revision in the final
+budget. Method D has no recency relevance component.
+On the Projector Calibration fixture Methods A-E preserved the older projector
+fact and all anchors. On the lexical-mismatch fixture Methods A-E all used the
 no-positive-match fallback and still missed the synonym-only old fact.
+
+The PRF Bridge fixture produced the following deterministic selection metrics:
+
+| Strategy | Messages | Est. tokens | Relevant-message recall | Atomic-fact recall | Irrelevant selected |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Method A | 17 | 237 / 240 | 0.75 | 0 / 1 | 11 |
+| Method E | 16 | 232 / 240 | 1.00 | 1 / 1 | 9 |
+
+Method E selected the three predefined bridge messages as feedback and chose
+`archive`, `automobile`, `invoice`, `service`, and `links` as expansion terms.
+The old invoice-location target had zero original BM25, positive expansion BM25,
+and was selected at second-stage rank four. This demonstrates the intended
+mechanism on a constructed case; it is not evidence of general superiority.
+
+The adverse PRF Query Drift fixture showed the opposite trade-off. Method A
+selected no drift messages, retained 14 of 20 annotated relevant messages, and
+covered 12 of 18 atomic facts. Method E expanded with `reviewed`, `catalog`,
+`mercury`, `beside`, and `near`; it selected all six Mercury drift messages,
+retained 7 of 20 relevant messages, and covered 5 of 18 atomic facts. PRF can
+therefore amplify an incidental topic when its top-ranked documents are not
+reliably relevant.
 
 The earlier one-run manual recency comparison observed Baseline selecting
 Harbor Hall in 3.85 seconds, Method A selecting Cedar Hall in 4.12 seconds, and
 Method B selecting Harbor Hall in 3.99 seconds. Methods A/B both retained the
 highly relevant 60-day-old message, selected 19 messages under the same
 333-token estimate, kept all anchors, and excluded recent lexical irrelevance.
-These and the deterministic fixture results are preliminary constructed-case
-observations, not statistically validated performance or generated-output
-quality claims. Manual OpenAI comparison of Methods C/D remains pending.
+The preliminary manual constructed-case review found Method C complete and
+temporally consistent on Orion, while Method D omitted the equipment-delivery
+owner. These and the deterministic fixture results are preliminary observations,
+not statistically validated performance or generated-output quality claims.
+Method E was not live-called during implementation.
 
-## 15. Technical Constraints and Limitations
+## 16. Technical Constraints and Limitations
 
 - BM25 measures lexical relevance, not semantic similarity.
 - Recency measures age, not truth, importance, or semantic relevance.
 - TF-IDF cosine measures lexical similarity, not semantic equivalence.
 - MMR diversity does not resolve contradiction or temporal truth.
-- The provisional alpha, half-life, and lambda have not been optimized or
-  validated.
+- PRF assumes its strongest initial matches are relevant; misleading feedback
+  can cause query drift and displace useful context.
+- PRF expansion is lexical, uses a small English stopword list, and does not
+  resolve synonymy when the original query has no positive match.
+- The provisional alpha, half-life, lambda, feedback count, expansion-term
+  count, and beta have not been optimized or validated.
 - Synonyms and paraphrases can cause false negatives.
 - Repeated terms and message length influence scores.
 - Individual-message ranking can reduce conversational coherence.
@@ -540,7 +669,7 @@ quality claims. Manual OpenAI comparison of Methods C/D remains pending.
 - The prototype and evaluation datasets remain small and fictional.
 - The project is not production-ready and does not provide long-term AI memory.
 
-## 16. Differences from the Original Study Project
+## 17. Differences from the Original Study Project
 
 Iteration 1 changes the callable input from `{ replyAs }` to the required
 `{ replyAs, strategy }`, adds a larger bounded candidate read for BM25, adds a
@@ -556,7 +685,11 @@ valid message timestamps into the pure selector; and adds local-only recency
 and iterative MMR diagnostics. It leaves the OpenAI model, prompt, structured
 schema, and explicit user approval behavior unchanged.
 
-## 17. Iterations and Milestones
+Iteration 3 also adds `bm25_prf`, deterministic two-stage lexical expansion,
+PRF diagnostics and fixtures, and a sixth selector option. It adds no external
+service and does not change the OpenAI request or response contract.
+
+## 18. Iterations and Milestones
 
 ### Iteration 1
 
@@ -569,14 +702,9 @@ deterministic fixtures, and regression testing.
 
 ### Iteration 3
 
-**In progress:** Methods B (BM25 + Recency), C (BM25 + Recency + MMR), and D
-(BM25 + MMR) are implemented, exposed, and automatically verified. The manual
-OpenAI output comparison for Methods C and D remains to be performed.
-
-### Future Work
-
-**Planned:** Method E (BM25 + PRF) as a separate classical, model-free query
-expansion investigation.
+**In progress:** Methods B (BM25 + Recency), C (BM25 + Recency + MMR), D
+(BM25 + MMR), and E (BM25 + PRF) are implemented, exposed, and automatically
+verified. Method E remains part of Iteration 3; no Iteration 4 is introduced.
 
 Deployment to Firebase Hosting or production Cloud Functions requires separate
 explicit approval.

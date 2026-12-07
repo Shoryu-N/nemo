@@ -16,6 +16,11 @@ import {
   lexicalMismatchFixture,
   mmrComparisonFixture,
   mmrFixtureMetadata,
+  prfBridgeFixtureMetadata,
+  prfBridgeTargetMessageId,
+  prfComparisonFixture,
+  prfDriftFixtureMetadata,
+  prfQueryDriftFixture,
   recencyComparisonFixture,
 } from "../fixtures/contextSelectionFixtures";
 
@@ -76,6 +81,7 @@ describe("fictional context-selection diagnostics", () => {
       "bm25_recency",
       "bm25_recency_mmr",
       "bm25_mmr",
+      "bm25_prf",
     ];
     const comparisons = strategies.map((strategy) => {
       const result = selectConversationContext(mmrComparisonFixture, strategy);
@@ -172,6 +178,78 @@ describe("fictional context-selection diagnostics", () => {
       mmrSelectionIteration !== undefined
     ))).toBe(true);
   });
+
+  it("exposes both PRF stages and bridge/drift evaluation metrics", () => {
+    const bridgeMethodA = selectConversationContext(
+      prfComparisonFixture,
+      "bm25",
+    );
+    const bridgeMethodE = selectConversationContext(
+      prfComparisonFixture,
+      "bm25_prf",
+    );
+    const driftMethodA = selectConversationContext(
+      prfQueryDriftFixture,
+      "bm25",
+    );
+    const driftMethodE = selectConversationContext(
+      prfQueryDriftFixture,
+      "bm25_prf",
+    );
+    const target = bridgeMethodE.diagnostics.rankedCandidates.find(
+      ({messageId}) => messageId === prfBridgeTargetMessageId,
+    );
+
+    if (showDiagnostics) {
+      console.info(JSON.stringify({
+        fixtureName: "prf-method-a-vs-method-e",
+        metricDefinitions: {
+          relevantMessageRecall:
+            "Selected annotated relevant historical messages divided by " +
+            "all annotated relevant historical messages.",
+          atomicFactRecall:
+            "Unique selected atomic fact IDs divided by all fixture atomic " +
+            "fact IDs; generated AI output is not used as ground truth.",
+          irrelevantMessageInclusion:
+            "Selected historical messages annotated irrelevant.",
+          queryDrift:
+            "Selected messages in the fixture's mercury_catalog group.",
+        },
+        bridge: {
+          methodA: buildPrfFixtureComparison(
+            bridgeMethodA,
+            prfComparisonFixture,
+            prfBridgeFixtureMetadata,
+          ),
+          methodE: buildPrfFixtureComparison(
+            bridgeMethodE,
+            prfComparisonFixture,
+            prfBridgeFixtureMetadata,
+          ),
+          methodEDiagnostics: bridgeMethodE.diagnostics,
+        },
+        drift: {
+          methodA: buildPrfFixtureComparison(
+            driftMethodA,
+            prfQueryDriftFixture,
+            prfDriftFixtureMetadata,
+          ),
+          methodE: buildPrfFixtureComparison(
+            driftMethodE,
+            prfQueryDriftFixture,
+            prfDriftFixtureMetadata,
+          ),
+          methodEDiagnostics: driftMethodE.diagnostics,
+        },
+      }, null, 2));
+    }
+
+    expect(bridgeMethodE.diagnostics.prf?.validFeedbackMessageCount).toBe(3);
+    expect(target).toMatchObject({originalBm25Score: 0});
+    expect(target?.finalPrfScore).toBeGreaterThan(0);
+    expect(driftMethodE.diagnostics.prf?.selectedExpansionTerms)
+      .toEqual(expect.arrayContaining(["catalog", "mercury"]));
+  });
 });
 
 const allStrategies: ContextSelectionStrategy[] = [
@@ -180,11 +258,65 @@ const allStrategies: ContextSelectionStrategy[] = [
   "bm25_recency",
   "bm25_recency_mmr",
   "bm25_mmr",
+  "bm25_prf",
 ];
 const retrievalStrategies = allStrategies.filter(
   (strategy): strategy is Exclude<ContextSelectionStrategy, "baseline"> =>
     strategy !== "baseline",
 );
+
+type FixtureMetadata = Map<string, {
+  relevance?: string;
+  atomicFactId?: string;
+  driftGroup?: string;
+}>;
+
+function buildPrfFixtureComparison(
+  result: ContextSelectionResult,
+  fixture: ContextCandidate[],
+  metadata: FixtureMetadata,
+) {
+  const anchorIds = new Set(fixture.slice(-3).map(({id}) => id));
+  const selectedHistoricalIds = result.selectedMessages
+    .filter(({id}) => !anchorIds.has(id))
+    .map(({id}) => id);
+  const relevantIds = [...metadata]
+    .filter(([, value]) => value.relevance === "relevant")
+    .map(([id]) => id);
+  const selectedRelevantIds = relevantIds.filter((id) => (
+    selectedHistoricalIds.includes(id)
+  ));
+  const allFactIds = new Set([...metadata.values()]
+    .flatMap(({atomicFactId}) => atomicFactId ? [atomicFactId] : []));
+  const selectedFactIds = new Set(selectedHistoricalIds.flatMap((id) => {
+    const factId = metadata.get(id)?.atomicFactId;
+    return factId ? [factId] : [];
+  }));
+  const irrelevantMessageIds = selectedHistoricalIds.filter((id) => (
+    metadata.get(id)?.relevance === "irrelevant"
+  ));
+  const queryDriftMessageIds = selectedHistoricalIds.filter((id) => (
+    metadata.get(id)?.driftGroup === "mercury_catalog"
+  ));
+
+  return {
+    selectedMessageCount: result.selectedMessages.length,
+    estimatedContextTokens: result.estimatedContextTokens,
+    estimatedBaselineTokens: result.estimatedBaselineTokens,
+    relevantMessageRecall: relevantIds.length > 0 ?
+      selectedRelevantIds.length / relevantIds.length : 0,
+    selectedRelevantIds,
+    atomicFactRecall: allFactIds.size > 0 ?
+      selectedFactIds.size / allFactIds.size : 0,
+    selectedAtomicFactIds: [...selectedFactIds].sort(),
+    irrelevantMessageInclusion: irrelevantMessageIds.length,
+    irrelevantMessageIds,
+    queryDriftMessageIds,
+    selectedExpansionTerms: result.diagnostics.prf?.selectedExpansionTerms,
+    finalChronologicalMessageIds:
+      result.diagnostics.finalChronologicalMessageIds,
+  };
+}
 
 function buildRegressionComparison(
   fixtureName: string,

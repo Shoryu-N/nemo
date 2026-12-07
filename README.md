@@ -23,6 +23,7 @@ This project is **not a production-ready messaging platform**. It was implemente
   - Method B — BM25 plus reproducible recency scoring
   - Method C — BM25 plus recency and MMR diversity selection
   - Method D — BM25 plus MMR diversity selection, without recency
+  - Method E — BM25 plus pseudo-relevance feedback query expansion
 - AI output containing:
   - `summary`
   - `importantInformation`
@@ -80,7 +81,7 @@ Only the backend Cloud Function calls OpenAI. The OpenAI API key is never placed
 2. The user sends and receives text messages in the fixed `main` room.
 3. The user explicitly clicks Analyze Conversation.
 4. The callable function retrieves a bounded valid-message history and applies
-   the selected Baseline or Method A-D context strategy.
+   the selected Baseline or Method A-E context strategy.
 5. At most 20 selected messages are restored to chronological order and sent to
    OpenAI for structured analysis.
 6. The frontend displays the summary, important information, and suggested reply.
@@ -128,12 +129,30 @@ cap, estimated Baseline token budget, fallback/backfill rules, and final
 chronological ordering remain unchanged. `lambda` is an experimental starting
 parameter, not an optimized value or a client request field.
 
-BM25 and TF-IDF similarity are lexical, not semantic. They may retrieve or
+Method E uses classical pseudo-relevance feedback (PRF) without recency or MMR.
+It takes the top three positive first-stage BM25 messages as feedback, extracts
+at most five document-weighted TF-IDF terms after excluding original query terms
+and common stopwords, then scores original and expansion BM25 separately:
+
+```text
+finalScore = 0.75 * normalizedOriginalBM25
+  + 0.25 * normalizedExpansionBM25
+```
+
+Expansion-only matches are eligible, allowing a feedback message to bridge the
+latest wording to an older relevant message. The latest three anchors, 100-item
+candidate window, 20-message cap, Baseline-sized estimated token budget,
+fallback/backfill behavior, and chronological output remain unchanged. If the
+first stage has no positive match, Method E uses Method A's existing fallback;
+if no valid expansion term remains, it behaves exactly like Method A.
+
+BM25, TF-IDF similarity, and PRF expansion are lexical, not semantic. They may retrieve or
 compare messages that share wording, but may miss synonyms or globally
 important facts unrelated to the current topic. Diversity can also retain an
-outdated fact alongside a newer correction. Any improvement in final AI output
-remains a hypothesis requiring evaluation. Detailed design and evaluation
-requirements are in `docs/CAPSTONE_SPEC.md`.
+outdated fact alongside a newer correction, while PRF can drift toward an
+incidental topic when its top feedback messages are misleading. Any improvement
+in final AI output remains a hypothesis requiring evaluation. Detailed design
+and evaluation requirements are in `docs/CAPSTONE_SPEC.md`.
 
 ## Project Structure
 
@@ -400,6 +419,57 @@ shows redundancy reduction and broader fixture fact coverage for C/D, but both
 can retain old and new venue revisions. Generated-output quality remains for a
 separate manual OpenAI experiment.
 
+Preliminary constructed-case evaluation found that Method C preserved all
+eight Orion facts with temporally consistent generated output, while Method D
+omitted the equipment-delivery owner. These observations are not statistically
+validated quality claims.
+
+### Compare Method A and Method E with the PRF fixtures
+
+Use an empty ephemeral Emulator Suite and seed the deterministic 29-message PRF
+Bridge conversation:
+
+```bash
+firebase emulators:start --project nemo-chat-app-645d
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 npm run seed:prf
+```
+
+The seeder is deterministic and idempotent. It accepts only a loopback
+Firestore Emulator, verifies the configured project, rejects production
+credentials, and refuses to mix with unrelated or conflicting room data. A
+second identical run must report zero created and zero updated documents; a
+modified deterministic document must produce a clear conflict refusal without
+overwriting it.
+
+The bridge fixture contains an old automobile-service invoice-location fact
+with no original-query overlap. Method A misses that fact. Method E's top-three
+car-repair feedback messages supply expansion terms including `automobile`,
+`service`, `invoice`, and `archive`, allowing the old fact to enter through its
+positive expansion BM25 score. In the deterministic selector run, Method E
+recovers the one atomic fact and all four relevant messages, while Method A
+recovers no atomic fact and three of four relevant messages.
+
+The test suite also includes two negative controls. In the query-drift fixture,
+incidental Mercury-catalog language in the strongest feedback messages causes
+Method E to select six drift messages and reduces annotated fact coverage from
+12/18 to 5/18. In the lexical-mismatch fixture, the original query has no
+positive match, so Method E uses the same Baseline fallback as Method A and
+still misses the synonym-only older fact. These cases make explicit that PRF is
+not semantic retrieval and does not guarantee improvement.
+
+Inspect both PRF stages, expansion terms and scores, component BM25 scores,
+normalization, final ranks, selected IDs, and reference metrics without calling
+OpenAI:
+
+```bash
+SHOW_CONTEXT_DIAGNOSTICS=true npm --prefix functions test -- \
+  --run test/contextSelection/diagnostics.test.ts --disableConsoleIntercept
+```
+
+Method E is available in the frontend as
+`Method E — BM25 + Pseudo-Relevance Feedback`. Switching strategies clears stale
+analysis but neither starts an OpenAI request nor sends a message.
+
 Run emulator-backed test suites:
 
 ```bash
@@ -528,7 +598,7 @@ These measurements are small-scale proof-of-concept observations and should not 
 ## Capstone Iteration 1 Automated Validation
 
 The following table records the completed Iteration 1 validation baseline;
-current Method A-D verification is reported by the commands above and in the
+current Method A-E verification is reported by the commands above and in the
 implementation handoff:
 
 | Category | Result |
@@ -543,9 +613,9 @@ implementation handoff:
 | Frontend and Functions Lint | Pass |
 
 The Functions tests include deterministic fictional positive, recency,
-lexical-mismatch, and MMR fixtures. To inspect fixture-only candidate scores,
-MMR iteration details, selected IDs, chronological output, metrics, and fallback
-assertions, run:
+lexical-mismatch, MMR, PRF bridge, and PRF query-drift fixtures. To inspect
+fixture-only candidate scores, PRF/MMR stage details, selected IDs,
+chronological output, metrics, and fallback assertions, run:
 
 ```bash
 SHOW_CONTEXT_DIAGNOSTICS=true npm --prefix functions test -- \
@@ -572,7 +642,9 @@ fallback categories.
 - TF-IDF cosine is lexical similarity, not semantic equivalence
 - MMR diversity can preserve complementary evidence but can also retain an
   outdated fact alongside a newer correction
-- The provisional recency and MMR parameters are not empirically optimized
+- PRF can amplify misleading terms from initially high-ranked messages and
+  drift away from the intended topic
+- The provisional recency, MMR, and PRF parameters are not empirically optimized
 - The BM25 candidate history is bounded to the latest 100 messages
 - Context token counts used during selection are character-based estimates, not
   exact OpenAI token counts

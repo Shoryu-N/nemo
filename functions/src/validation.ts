@@ -14,6 +14,7 @@ const contextSelectionStrategies = [
   "bm25_recency",
   "bm25_recency_mmr",
   "bm25_mmr",
+  "bm25_prf",
 ];
 
 /**
@@ -50,7 +51,7 @@ export function validateAnalyzeConversationInput(
   if (!isContextSelectionStrategy(data.strategy)) {
     throw new HttpsError(
       "invalid-argument",
-      "strategy must be one of the five implemented context strategies.",
+      "strategy must be one of the six implemented context strategies.",
     );
   }
 

@@ -18,6 +18,10 @@ const strategyOptions: Array<{
     label: 'Method C — BM25 + Recency + MMR',
   },
   { value: 'bm25_mmr', label: 'Method D — BM25 + MMR' },
+  {
+    value: 'bm25_prf',
+    label: 'Method E — BM25 + Pseudo-Relevance Feedback',
+  },
 ]
 
 export function ContextStrategySelector({
